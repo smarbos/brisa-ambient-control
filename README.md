@@ -292,6 +292,34 @@ TEST_BUZZER: beeping for 1 second.   <- buzzer test triggered (Serial command or
   instead - e.g. "1242 / 2500 (50%)" - rather than a bare number with
   nothing to compare it to.
 
+### Offline log (alerts, WiFi outages and restarts survive power cuts)
+
+Whatever the server should hear about but can't at that moment is written to a small queue in
+NVS (namespace `offline`), so it survives reboots and power-offs, and is sent once the device is
+online again - one entry every 4 seconds, under the API's 20 requests/minute limit, and removed
+from flash only after the server accepts it:
+
+- **An alert that couldn't be delivered** (no WiFi, TLS/connection error, 429, 5xx). It's still
+  tried right away first, so an emergency is never stuck behind a backlog.
+- **A WiFi outage.** A drop sets a flag in flash immediately. On reconnect the device reports how
+  long it was offline; if it was switched off before recovering, it reports that instead.
+- **Every restart**, with its cause from `esp_reset_reason()` - power-on (unplugged, power cut or
+  the EN button), brownout, crash, watchdog. Queued at boot, so unplugging the device always
+  reaches the server, even if it's plugged back in somewhere without WiFi.
+
+They arrive at `/ambient-alerts` like any alert: delayed ones keep their own sensor and get a
+note appended to `detail` ("enviado con retraso: ocurrió hace 12 min"); outages and restarts use
+the sensor name `conexion`, which the API's generic message builder shows as-is and, not being
+`sound`, always notifies staff. The device has no clock, so times are relative to when it's sent
+or to the power-on they happened in. No API change was needed: `sensor` is a free string.
+
+Limits: the queue holds 16 entries; when full the oldest are dropped and the count is reported
+once it drains. Offline repeats of the same alert within 5 minutes (continuous noise re-raises the
+sound alert every 5 s) are merged into one entry with a count, written to flash at most once a
+minute - so a power cut can lose up to a minute of that repeat count, never the entry itself.
+The server still files delayed sound alerts against the quiet-hours windows at the time they
+arrive, not when they happened.
+
 ### Heartbeat / device offline detection
 
 Once WiFi connects (initially, or after a reconnect - see above), the

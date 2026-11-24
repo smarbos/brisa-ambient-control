@@ -4,6 +4,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <DHT.h>
 #include <driver/i2s.h>
 #include <math.h>
@@ -180,6 +181,49 @@ uint32_t soundLevelCount = 0;
 unsigned long lastHeartbeatAt = 0;
 bool wifiWasConnected = false;
 
+// ---- Offline log ----
+// Anything the server should hear about but couldn't at the time - an alert raised while WiFi
+// was down or the API unreachable, a WiFi outage, a restart or power cut - goes into a small
+// queue in NVS (flash), so it survives reboots and power-offs and is sent once the device is
+// back online. The server only knows when heartbeats stop; this tells it what happened meanwhile.
+// Stored in its own namespace, apart from the calibration values.
+const char* OFFLINE_NAMESPACE = "offline";
+const size_t OFFLINE_QUEUE_MAX = 16;
+// The API allows 20 ambient requests a minute per client, so a backlog is sent one entry every
+// 4 seconds, leaving room for heartbeats. A failed send waits longer before trying again.
+const unsigned long OFFLINE_SEND_SPACING_MS = 4000;
+const unsigned long OFFLINE_RETRY_MS = 30000;
+// The "sensor" name these events are reported under. Not a real sensor: the API accepts any
+// name, and anything other than "sound" always notifies staff.
+const char* CONNECTION_SENSOR = "conexion";
+const int32_t NO_VALUE = INT32_MIN;  // level/threshold omitted from the JSON
+// Continuous noise re-raises the sound alert every few seconds. Offline, repeats of the same
+// alert within this long of the previous one are merged into one entry (with a count) instead of
+// filling the queue, and a merge is written to flash at most once per OFFLINE_MERGE_SAVE_MS to
+// spare it - a power cut can lose at most that last minute of repeat counting.
+const uint32_t OFFLINE_MERGE_SEC = 5 * 60;
+const unsigned long OFFLINE_MERGE_SAVE_MS = 60000;
+
+struct OfflineEntry {
+  char sensor[16];
+  int32_t level;
+  int32_t threshold;
+  uint32_t bootCount;  // which power-on this happened in
+  uint32_t uptimeSec;  // seconds after that power-on
+  uint32_t lastSec;    // uptime of the latest merged repeat
+  uint16_t repeats;    // merged repeats after the first
+  char detail[176];    // UTF-8; every message written into it fits, so it's never cut mid-character
+};
+
+Preferences offlinePrefs;
+OfflineEntry offlineQueue[OFFLINE_QUEUE_MAX];
+size_t offlineCount = 0;
+uint32_t offlineDropped = 0;  // oldest entries pushed out by a full queue, reported once drained
+uint32_t bootCount = 0;
+unsigned long lastOfflineSendAt = 0;
+unsigned long offlineSendWaitMs = 0;
+unsigned long lastOfflineSaveAt = 0;
+
 // A reading at or above this counts as an elevated CO level. No datasheet-backed default
 // exists for this specific uncalibrated breakout, so this is a rough placeholder only - run
 // CALIBRATE_CO on the actual installed hardware before trusting alerts.
@@ -316,6 +360,12 @@ int loadGasThreshold(const char* key, int defaultValue, int maxValue) {
   return stored;
 }
 
+void beginOfflineLog();
+void sendAmbientAlert(const String& sensor, int level, int threshold, const String& detail);
+void sendConnectionEvent(const String& detail);
+void noteWifiChange(bool connected);
+void sendOfflineBacklog(unsigned long now);
+
 void setup() {
   Serial.begin(115200);
   bootAt = millis();
@@ -350,6 +400,8 @@ void setup() {
   Serial.println("Send CALIBRATE <pin> over Serial (in a quiet room) to re-measure the sound threshold.");
   Serial.println("Send CALIBRATE_CO <pin> over Serial (in clean air) to re-measure the CO threshold.");
   Serial.println("Send CALIBRATE_SMOKE <pin> over Serial (in clean air) to re-measure the smoke threshold.");
+
+  beginOfflineLog();
 
   connectWiFi();
 }
@@ -564,17 +616,23 @@ void checkSerialCommand() {
 // the raw level so the Sensors page can show the reading relative to what actually triggered
 // it, instead of a bare uncalibrated number. Always the sensor's normal alert threshold, even
 // for an emergency-tier alert, so "threshold" means the same thing everywhere it's shown.
-// Only called for an actual ALERT (repeated loud noise, sustained elevated CO, or a smoke
-// threshold crossing), not every raw sample - keeps server/notification traffic to genuine
-// incidents. `threshold` is this sensor's own calibrated alert threshold (loudThreshold,
-// coAlertThreshold, or smokeAlertThreshold) at the moment of the alert - reported alongside
-// the raw level so the Sensors page can show the reading relative to what actually triggered
-// it, instead of a bare uncalibrated number. Always the sensor's normal alert threshold, even
-// for an emergency-tier alert, so "threshold" means the same thing everywhere it's shown.
-void sendAmbientAlert(const String& sensor, int level, int threshold, const String& detail) {
+// The alert body; level/threshold are left out when NO_VALUE (connection events have neither).
+String alertBody(const char* sensor, int32_t level, int32_t threshold, const String& detail) {
+  String body = String("{\"deviceId\":\"") + DEVICE_ID + "\",\"sensor\":\"" + sensor + "\"";
+  if (level != NO_VALUE) {
+    body += String(",\"level\":") + level;
+  }
+  if (threshold != NO_VALUE) {
+    body += String(",\"threshold\":") + threshold;
+  }
+  body += ",\"detail\":\"" + detail + "\"}";
+  return body;
+}
+
+// Returns the HTTP status, or 0 without WiFi (HTTPClient's own errors are negative).
+int postAlertStatus(const String& body) {
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Skipping alert POST: WiFi not connected.");
-    return;
+    return 0;
   }
 
   HTTPClient http;
@@ -583,15 +641,254 @@ void sendAmbientAlert(const String& sensor, int level, int threshold, const Stri
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + AMBIENT_API_KEY);
 
-  String body = String("{\"deviceId\":\"") + DEVICE_ID + "\",\"sensor\":\"" + sensor + "\",\"level\":" + level +
-                ",\"threshold\":" + threshold + ",\"detail\":\"" + detail + "\"}";
-
   int statusCode = http.POST(body);
   Serial.print("POST ");
   Serial.print(url);
   Serial.print(" -> ");
   Serial.println(statusCode);
   http.end();
+  return statusCode;
+}
+
+bool isDelivered(int statusCode) {
+  return statusCode >= 200 && statusCode < 300;
+}
+
+// The server read the request and refused its content - sending it again can't succeed. Not
+// 401/403 (a wrong API key is fixable on the server side) or 429 (rate limit).
+bool isPermanentlyRejected(int statusCode) {
+  return statusCode == 400 || statusCode == 413 || statusCode == 422;
+}
+
+bool postAlert(const String& body) {
+  return isDelivered(postAlertStatus(body));
+}
+
+void saveOfflineQueue() {
+  if (offlineCount == 0) {
+    offlinePrefs.remove("queue");
+  } else {
+    offlinePrefs.putBytes("queue", offlineQueue, offlineCount * sizeof(OfflineEntry));
+  }
+  offlinePrefs.putUInt("dropped", offlineDropped);
+  lastOfflineSaveAt = millis();
+}
+
+void queueOffline(const char* sensor, int32_t level, int32_t threshold, const String& detail) {
+  uint32_t nowSec = millis() / 1000;
+  if (offlineCount > 0 && strcmp(sensor, CONNECTION_SENSOR) != 0) {
+    OfflineEntry& last = offlineQueue[offlineCount - 1];
+    if (strcmp(last.sensor, sensor) == 0 && last.bootCount == bootCount && nowSec - last.lastSec <= OFFLINE_MERGE_SEC) {
+      last.repeats++;
+      last.lastSec = nowSec;
+      if (level != NO_VALUE && level > last.level) {
+        last.level = level;  // report the worst reading of the run
+      }
+      if (millis() - lastOfflineSaveAt >= OFFLINE_MERGE_SAVE_MS) {
+        saveOfflineQueue();
+      }
+      return;
+    }
+  }
+
+  if (offlineCount == OFFLINE_QUEUE_MAX) {
+    // Full: keep the newest, count what was pushed out so the server still hears about it.
+    memmove(&offlineQueue[0], &offlineQueue[1], (OFFLINE_QUEUE_MAX - 1) * sizeof(OfflineEntry));
+    offlineCount--;
+    offlineDropped++;
+  }
+  OfflineEntry& entry = offlineQueue[offlineCount++];
+  memset(&entry, 0, sizeof(entry));
+  strlcpy(entry.sensor, sensor, sizeof(entry.sensor));
+  entry.level = level;
+  entry.threshold = threshold;
+  entry.bootCount = bootCount;
+  entry.uptimeSec = nowSec;
+  entry.lastSec = nowSec;
+  strlcpy(entry.detail, detail.c_str(), sizeof(entry.detail));
+  saveOfflineQueue();
+
+  Serial.print("OFFLINE_SAVED,");
+  Serial.print(sensor);
+  Serial.print(",");
+  Serial.print(offlineCount);
+  Serial.println(" waiting");
+}
+
+// "3 h 12 min", "4 min 5 s", "12 s"
+String formatDuration(uint32_t seconds) {
+  if (seconds >= 3600) {
+    return String(seconds / 3600) + " h " + String((seconds % 3600) / 60) + " min";
+  }
+  if (seconds >= 60) {
+    return String(seconds / 60) + " min " + String(seconds % 60) + " s";
+  }
+  return String(seconds) + " s";
+}
+
+// Appended to a delayed entry's detail. The device has no clock, so times are given relative
+// to now (same power-on) or to the power-on they happened in.
+String delayNote(const OfflineEntry& entry) {
+  String note;
+  if (entry.bootCount == bootCount) {
+    note = " [enviado con retraso: ocurrió hace " + formatDuration(millis() / 1000 - entry.uptimeSec);
+    if (entry.repeats > 0) {
+      note += ", se repitió " + String(entry.repeats) + " veces más, la última hace " +
+              formatDuration(millis() / 1000 - entry.lastSec);
+    }
+  } else {
+    note = " [enviado con retraso: ocurrió antes de un reinicio, a los " + formatDuration(entry.uptimeSec) +
+           " de encendido";
+    if (entry.repeats > 0) {
+      note += ", se repitió " + String(entry.repeats) + " veces más durante " +
+              formatDuration(entry.lastSec - entry.uptimeSec);
+    }
+  }
+  return note + "]";
+}
+
+// Only called for an actual ALERT (repeated loud noise, sustained elevated CO, or a smoke
+// threshold crossing), not every raw sample - keeps server/notification traffic to genuine
+// incidents. `threshold` is this sensor's own calibrated alert threshold (loudThreshold,
+// coAlertThreshold, or smokeAlertThreshold) at the moment of the alert - reported alongside
+// the raw level so the Sensors page can show the reading relative to what actually triggered
+// it, instead of a bare uncalibrated number. Always the sensor's normal alert threshold, even
+// for an emergency-tier alert, so "threshold" means the same thing everywhere it's shown.
+// Sent right away even if older entries are still waiting, so an emergency is never stuck
+// behind a backlog; if it can't be delivered it joins the offline log.
+void sendAmbientAlert(const String& sensor, int level, int threshold, const String& detail) {
+  if (postAlert(alertBody(sensor.c_str(), level, threshold, detail))) {
+    return;
+  }
+  Serial.println("Alert not delivered - saved to the offline log, will send when back online.");
+  queueOffline(sensor.c_str(), level, threshold, detail);
+}
+
+void sendConnectionEvent(const String& detail) {
+  sendAmbientAlert(CONNECTION_SENSOR, NO_VALUE, NO_VALUE, detail);
+}
+
+const char* resetReasonText(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON:
+      return "se encendió (lo desenchufaron, se cortó la luz o se apretó el botón de reinicio)";
+    case ESP_RST_BROWNOUT:
+      return "se reinició por una caída de tensión en la alimentación";
+    case ESP_RST_SW:
+      return "se reinició por software";
+    case ESP_RST_PANIC:
+      return "se reinició por un error del programa";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+      return "se reinició porque el programa se colgó";
+    case ESP_RST_EXT:
+      return "se reinició desde el pin de reinicio";
+    default:
+      return "se reinició por un motivo desconocido";
+  }
+}
+
+// Called once from setup(), before WiFi: loads whatever an earlier power-on couldn't send,
+// counts this power-on, and logs the restart itself - so unplugging the device always reaches
+// the server, even if it's plugged back in somewhere without WiFi.
+void beginOfflineLog() {
+  offlinePrefs.begin(OFFLINE_NAMESPACE, false);
+  bootCount = offlinePrefs.getUInt("boots", 0) + 1;
+  offlinePrefs.putUInt("boots", bootCount);
+
+  size_t stored = offlinePrefs.isKey("queue") ? offlinePrefs.getBytesLength("queue") : 0;
+  if (stored % sizeof(OfflineEntry) != 0 || stored > sizeof(offlineQueue)) {
+    stored = 0;  // written by a firmware with a different entry layout - can't be read safely
+  }
+  offlineCount = stored > 0 ? offlinePrefs.getBytes("queue", offlineQueue, stored) / sizeof(OfflineEntry) : 0;
+  offlineDropped = offlinePrefs.getUInt("dropped", 0);
+
+  Serial.print("Boot #");
+  Serial.print(bootCount);
+  Serial.print(", ");
+  Serial.print(offlineCount);
+  Serial.println(" offline entries waiting.");
+
+  // Not sent directly: nothing is connected yet. The backlog sender delivers it once online.
+  queueOffline(CONNECTION_SENSOR, NO_VALUE, NO_VALUE,
+               String("El aparato ") + resetReasonText(esp_reset_reason()) + ".");
+}
+
+// Called on every WiFi state change. A drop is written to flash at once (a flag that survives a
+// power cut); when the connection comes back, the outage is reported with its length, or as
+// "lost before a restart" if the device was switched off before it recovered.
+void noteWifiChange(bool connected) {
+  if (!connected) {
+    if (!offlinePrefs.getBool("wifiLost", false)) {
+      offlinePrefs.putBool("wifiLost", true);
+      offlinePrefs.putUInt("lostBoot", bootCount);
+      offlinePrefs.putUInt("lostSec", millis() / 1000);
+      Serial.println("WIFI_LOST saved to the offline log.");
+    }
+    return;
+  }
+
+  if (!offlinePrefs.getBool("wifiLost", false)) {
+    return;
+  }
+  uint32_t lostBoot = offlinePrefs.getUInt("lostBoot", 0);
+  uint32_t lostSec = offlinePrefs.getUInt("lostSec", 0);
+  offlinePrefs.putBool("wifiLost", false);
+
+  if (lostBoot == bootCount) {
+    String detail = "El aparato estuvo sin conexión WiFi durante " + formatDuration(millis() / 1000 - lostSec) + ".";
+    if (offlineCount > 0) {
+      detail += " Los avisos de ese tiempo se envían a continuación.";
+    }
+    sendConnectionEvent(detail);
+  } else {
+    sendConnectionEvent("El aparato perdió la conexión WiFi a los " + formatDuration(lostSec) +
+                        " de encendido y se apagó o reinició antes de recuperarla.");
+  }
+}
+
+// Called every loop(): while online, sends the oldest waiting entry, one every
+// OFFLINE_SEND_SPACING_MS. Removed from flash only after the server accepts it.
+void sendOfflineBacklog(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED || now - lastOfflineSendAt < offlineSendWaitMs) {
+    return;
+  }
+
+  if (offlineCount == 0) {
+    if (offlineDropped == 0) {
+      return;
+    }
+    lastOfflineSendAt = now;
+    String detail = "El registro sin conexión se llenó y se descartaron los " + String(offlineDropped) +
+                    " avisos más antiguos.";
+    if (postAlert(alertBody(CONNECTION_SENSOR, NO_VALUE, NO_VALUE, detail))) {
+      offlineDropped = 0;
+      saveOfflineQueue();
+      offlineSendWaitMs = OFFLINE_SEND_SPACING_MS;
+    } else {
+      offlineSendWaitMs = OFFLINE_RETRY_MS;
+    }
+    return;
+  }
+
+  lastOfflineSendAt = now;
+  const OfflineEntry& entry = offlineQueue[0];
+  int statusCode = postAlertStatus(alertBody(entry.sensor, entry.level, entry.threshold, String(entry.detail) + delayNote(entry)));
+  if (isPermanentlyRejected(statusCode)) {
+    Serial.print("OFFLINE_REJECTED,");
+    Serial.print(entry.sensor);
+    Serial.print(",");
+    Serial.println(entry.detail);
+  }
+  if (isDelivered(statusCode) || isPermanentlyRejected(statusCode)) {
+    memmove(&offlineQueue[0], &offlineQueue[1], (offlineCount - 1) * sizeof(OfflineEntry));
+    offlineCount--;
+    saveOfflineQueue();
+    offlineSendWaitMs = OFFLINE_SEND_SPACING_MS;
+  } else {
+    offlineSendWaitMs = OFFLINE_RETRY_MS;
+  }
 }
 
 // Sent once right after WiFi connects, then every HEARTBEAT_INTERVAL_MS - proves the device
@@ -907,11 +1204,15 @@ void loop() {
     // anyone who got a DEVICE_OFFLINE alert) finds out we're back as soon as possible.
     sendHeartbeat(takeAverageSoundLevel(), lastCoValue, lastSmokeValue, lastTemperature, lastHumidity);
     lastHeartbeatAt = now;
+    noteWifiChange(true);
+  } else if (!wifiConnected && wifiWasConnected) {
+    noteWifiChange(false);
   } else if (wifiConnected && now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
     sendHeartbeat(takeAverageSoundLevel(), lastCoValue, lastSmokeValue, lastTemperature, lastHumidity);
     lastHeartbeatAt = now;
   }
   wifiWasConnected = wifiConnected;
+  sendOfflineBacklog(now);
 
   // Independent of the 100ms analog-sensor sampling below - the DHT22 needs a much slower,
   // dedicated cadence (see DHT_SAMPLE_INTERVAL_MS), so this check isn't gated by the early
