@@ -6,57 +6,59 @@ reporting them to a server for storage and threshold notifications.
 ## Hardware
 
 - ESP32-WROOM-32 DevKit, 38-pin, USB-C
-- MAX9814 electret mic amplifier module (5-pin: AR, OUT, GAIN, VDD, GND)
+- INMP441 I2S MEMS microphone module (6-pin: VDD, GND, SD, SCK, WS, L/R)
 - MQ-7 carbon monoxide sensor module (4-pin: VCC, GND, AO, DO)
 - MQ-2 smoke/combustible gas sensor module (4-pin: VCC, GND, AO, DO)
 - DHT22 temperature/humidity sensor module (3-pin: VCC, DATA, GND)
 - Active buzzer module (2-3 pin, has its own oscillator) - alert buzzer
 
-## Wiring (mic amp, MAX9814)
+Wiring below is for the main board in `pcb/` (v1.3): each module plugs into
+its own JST-XH socket. See `PINOUT.md` for the full pin map.
 
-| Sensor pin | ESP32 pin     |
-|------------|---------------|
-| VDD        | 3V3           |
-| GND        | GND           |
-| OUT        | GPIO34        |
-| GAIN       | 3V3           |
-| AR         | not connected |
+## Wiring (microphone, INMP441)
 
-GPIO34 is an ADC1, input-only pin, chosen to avoid the boot-strapping pins
-(0/2/12/15) and the flash SPI pins (6-11).
+| Mic pin | ESP32 pin |
+|---------|-----------|
+| VDD     | 3V3       |
+| GND     | GND       |
+| SD      | GPIO35    |
+| SCK     | GPIO32    |
+| WS      | GPIO33    |
+| L/R     | GND (tie it on the mic module) |
 
-`GAIN` and `AR` are hardware-only 3-state pins (float/GND/VDD), not signals to read - they
-pick a fixed behavior on the chip itself rather than something the firmware controls. Per the
-module's datasheet:
-- `GAIN`: floating = 60dB (most sensitive), tied to GND = 50dB, tied to VDD = 40dB. Tied to
-  VDD (3V3) here: at 60dB the chip's automatic gain control raised a quiet room's background
-  noise until it filled most of the ADC range, so quiet and loud read almost the same.
-  Recalibrate after changing it.
-- `AR` (attack/release ratio for the chip's own automatic gain control): floating is the
-  default used here; GND and VDD select faster release ratios.
+A digital I2S mic, read in `setupMic()` / `readSoundLevel()` (`src/main.cpp`). SD is data into
+the ESP32, so input-only GPIO35 is fine; SCK and WS are clocks the ESP32 drives, so they need
+output-capable pins. L/R to GND makes the mic send the left channel, which is what the firmware
+reads. Keep the cable short (~30 cm at most) - it carries a ~1 MHz clock.
 
-`OUT` here is a raw AC-coupled audio waveform - datasheet-specified ~1.25V DC bias, up to 2Vpp
-swing - not a pre-detected loudness envelope like the 3-pin module this replaced. See
-`readSoundLevel()` in `src/main.cpp`: it samples continuously for a short window
-(`SOUND_WINDOW_MS`, 50ms) and reports the RMS amplitude as the loudness value. RMS rather than
-peak-to-peak, because peak-to-peak is set by the two most extreme samples in the window, so a
-single ADC spike reads as loud.
+It replaced a MAX9814 analog mic amp, whose automatic gain control turned its own gain down as
+the room got louder - squashing exactly the quiet/loud difference this device exists to measure.
+The INMP441 has no gain control and a fixed, datasheet-specified sensitivity (-26 dBFS for a
+94 dB SPL tone), so `readSoundLevel()` turns the RMS of 50ms of samples into an approximate
+sound pressure level in dB (unweighted, about +/-1 dB unit to unit - a room-loudness reading,
+not a certified sound meter). Being digital, it also doesn't pick up the ADC noise WiFi causes.
+
+Bring-up: `pio run -e sound-sensor-test --target upload` flashes a mic-only sketch
+(`src/sound_sensor_test/`) that prints the raw sample and dB level, to check the wiring before
+the real firmware.
 
 ## Wiring (MQ-7 carbon monoxide sensor)
 
 | Sensor pin | ESP32 pin |
 |------------|-----------|
-| VCC        | 3V3       |
+| VCC        | 5V        |
 | GND        | GND       |
-| AO         | GPIO35    |
+| AO         | GPIO39 (VN), through a 10k/20k divider (+1uF filter) |
 | DO         | not connected |
 
-Like the mic amp, only the raw analog signal is used - DO is a
-threshold comparator with an on-board trimmer, and isn't read. GPIO35 is
-another ADC1, input-only pin, distinct from the mic amp's GPIO34.
+Only the raw analog signal is used - DO is a
+threshold comparator with an on-board trimmer, and isn't read. GPIO39 is
+another ADC1, input-only pin.
 
-This is a simple breakout that runs the MQ-7's heater continuously at 5V
-with no firmware control. A datasheet-correct reading duty-cycles the
+The breakout's heater is wired straight to VCC, so it runs continuously at
+5V with no firmware control. AO swings up to ~5V at that supply, which is why
+it reaches the ESP32 through the main board's 10k/20k divider (2/3 scale,
+never above 3.3V); the 1uF on the divider node smooths ADC noise. A datasheet-correct reading duty-cycles the
 heater (~60s at 5V, ~90s at 1.4V) for calibrated ppm values - this board
 doesn't expose that, so readings here are a relative CO trend, not a
 calibrated ppm measurement.
@@ -65,15 +67,15 @@ calibrated ppm measurement.
 
 | Sensor pin | ESP32 pin |
 |------------|-----------|
-| VCC        | 3V3       |
+| VCC        | 5V        |
 | GND        | GND       |
-| AO         | GPIO32    |
+| AO         | GPIO34, through a 10k/20k divider (+1uF filter) |
 | DO         | not connected |
 
-Same shape as the MQ-7 breakout: DO unconnected, heater runs continuously
-on-board with no firmware control, so readings are a relative smoke trend.
-GPIO32 is another ADC1, input-only pin, distinct from GPIO34 (sound) and
-GPIO35 (CO).
+Same shape as the MQ-7 breakout: DO unconnected, heater runs continuously at
+5V with no firmware control (AO divided down the same way), so readings are a
+relative smoke trend.
+GPIO34 is another ADC1, input-only pin, distinct from GPIO39 (CO).
 
 ## Wiring (DHT22 temperature/humidity sensor)
 
@@ -95,12 +97,15 @@ fetches them automatically on build).
 
 | Buzzer pin | ESP32 pin |
 |------------|-----------|
-| VCC/+      | 3V3       |
+| VCC/+      | 5V        |
 | GND/-      | GND       |
-| I/O        | GPIO26    |
+| I/O        | GPIO26, through a 1k series resistor |
 
 This is an active buzzer (has its own oscillator), so it's driven with a
-plain digital HIGH/LOW - no `tone()`/PWM needed. GPIO26 is a
+plain digital HIGH/LOW - no `tone()`/PWM needed. It runs from 5V for full
+volume; that only works with a module that sounds on HIGH (an NPN driver,
+as this firmware assumes), and the 1k resistor keeps a 5V signal out of the
+GPIO if a cable ever ends up in the wrong socket. GPIO26 is a
 general-purpose digital output pin, distinct from every other pin already
 in use. It only sounds during a declared "emergency" - see the Current
 status section below for what that means and how it clears.
@@ -145,16 +150,15 @@ Sensores page (queued on the server, delivered on the device's next
 heartbeat - see the API's `AmbientService.recordHeartbeat` - so it can take
 up to `HEARTBEAT_INTERVAL_MS`, 5 minutes, to actually beep).
 
-The mic amp (MAX9814) has no built-in loudness detection: OUT is the raw AC-coupled audio
-waveform (~1.25V DC bias, up to 2Vpp swing). `readSoundLevel()` derives a loudness value from
-it in firmware - RMS amplitude over a short sampling window - which the sound-alerting logic
-below then compares against `loudThreshold`.
+`readSoundLevel()` turns 50ms of INMP441 audio into an approximate dB SPL level (see the
+microphone wiring section above), which the sound-alerting logic below then compares against
+`loudThreshold`.
 
 Serial output (115200 baud):
 
 ```
-millis,analog                        <- sound sample, every 100ms
-EVENT,millis,analog                  <- a loud event: sustained loud sound, or another 5s of it
+millis,sound_db                      <- sound level (dB SPL), every 100ms
+EVENT,millis,sound_db                <- a loud event: sustained loud sound, or another 5s of it
 ALERT,millis,5 loud events within 30000ms   <- repeat-noise rule triggered, POSTed to the API
 CO,millis,analog                     <- CO sample, every 100ms
 CO_HIGH,millis,analog                <- CO reading just crossed coAlertThreshold
@@ -168,26 +172,26 @@ HUMIDITY,percent                     <- DHT22 sample, every 5s (only on a succes
 TEST_BUZZER: beeping for 1 second.   <- buzzer test triggered (Serial command or admin page)
 ```
 
-- `loudThreshold` marks a sample as "loud" - starts at `DEFAULT_LOUD_THRESHOLD`
-  (150, a rough placeholder for 40dB gain) on a fresh device, but should be
+- `loudThreshold` (dB) marks a sample as "loud" - starts at `DEFAULT_LOUD_THRESHOLD`
+  (70 dB, loud conversation or a TV turned up) on a fresh device, but should be
   calibrated for wherever it's actually installed: make sure the room is
   quiet and run `scripts/calibrate.py` (or send the line `CALIBRATE <pin>` from
   the Serial Monitor - see "Serial PIN" below). The firmware samples for 5 seconds, takes the 99th
   percentile of those quiet readings (so one stray spike can't inflate it),
-  sets the threshold to 3x that (at least +50), prints
+  sets the threshold to that + 10 dB, prints
   `CALIBRATED,threshold,ambientLevel`, and saves it to flash (ESP32 NVS) so
   it survives a power-off - no need to recalibrate after every reboot, only
-  when the install location, its background noise, or the `GAIN` wiring
-  changes. The saved key changed along with the switch from peak-to-peak to
-  RMS, so a threshold calibrated before that is ignored.
+  when the install location or its background noise changes. The saved key
+  changes whenever the reading's units do (it's `loudDb` since the INMP441),
+  so a threshold calibrated for the old MAX9814 is ignored.
 - If the calibrated threshold flags the room's normal everyday volume as
-  loud, set it explicitly instead: `scripts/calibrate.py --threshold 200` (or
-  send `SET_LOUD_THRESHOLD 200 <pin>`). Prints `LOUD_THRESHOLD_SET,value` and saves
-  it to flash the same way. For reference, party-level music measured ~150-300
-  (median ~230) on the living-room unit, and a quiet room ~20-30.
+  loud, set it explicitly instead: `scripts/calibrate.py --threshold 75` (or
+  send `SET_LOUD_THRESHOLD 75 <pin>`). Prints `LOUD_THRESHOLD_SET,value` and saves
+  it to flash the same way. Typical levels: a quiet room ~30-45 dB, normal
+  conversation ~60, a TV turned up ~70, a party with music 80-100.
 - A sound counts as loud only after 3 consecutive readings (~250ms) at/above
   the threshold - single spikes and one-off claps or bangs don't count - and
-  stays loud until a reading drops below 75% of the threshold, so a level
+  stays loud until a reading drops 3 dB below the threshold, so a level
   hovering right at the threshold isn't counted as many events. An `EVENT` is
   logged when it becomes loud, and again every 5s it stays loud, so
   continuous noise (music, a party) still reaches the repeat rule below.
@@ -282,9 +286,9 @@ TEST_BUZZER: beeping for 1 second.   <- buzzer test triggered (Serial command or
 - Every heartbeat and alert also reports the sensor's own current calibrated
   threshold (`loudThreshold`/`coAlertThreshold`/`smokeAlertThreshold`)
   alongside its raw reading - temperature/humidity have none, so that field
-  is simply omitted for them. Raw readings are uncalibrated ADC counts
-  (0-4095) with no real-world unit (see "Note on MQ-7/MQ-2 accuracy"
-  above), so the Sensors page shows the reading against this threshold
+  is simply omitted for them. Sound is an approximate dB SPL; CO and smoke
+  are uncalibrated ADC counts (0-4095) with no real-world unit (see "Note on
+  MQ-7/MQ-2 accuracy" above), so the Sensors page shows each reading against this threshold
   instead - e.g. "1242 / 2500 (50%)" - rather than a bare number with
   nothing to compare it to.
 

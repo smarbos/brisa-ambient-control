@@ -5,6 +5,8 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <DHT.h>
+#include <driver/i2s.h>
+#include <math.h>
 
 #include "config.h"
 #include "root_ca.h"
@@ -15,29 +17,30 @@
 // call constructing (and needing to reconfigure) its own client.
 WiFiClientSecure secureClient;
 
-// MAX9814 electret mic amplifier module (5-pin: AR, OUT, GAIN, VDD, GND).
-// Unlike the old 3-pin module, OUT is NOT a peak-detector envelope - it's the
-// raw AC-coupled audio waveform, biased around a ~1.25V DC offset with up to
-// 2Vpp swing, oscillating at actual audio frequencies. A single analogRead()
-// per loop would just catch a random instantaneous point on that waveform,
-// not "how loud" - see readSoundLevel() below, which derives a loudness
-// value (RMS amplitude over a short sampling window) from it.
-// GAIN and AR are hardware-only 3-state pins (float/GND/VDD), not ESP32
-// signals. GAIN is tied to VDD (40dB, the least sensitive setting): at the
-// floating 60dB default the chip's AGC turned a quiet room's background noise
-// up until it filled most of the ADC range, leaving little room between
-// "quiet" and "loud" - see PINOUT.md.
-const int SOUND_SENSOR_PIN = 34; // ADC1, input-only, avoids strapping/flash pins
+// INMP441 I2S MEMS microphone (VDD, GND, SD, SCK, WS, L/R - L/R tied to GND on the module, so
+// it sends the left channel). Unlike the analog MAX9814 it replaced, it has no automatic gain
+// control and a fixed, datasheet-specified sensitivity (-26 dBFS for a 94 dB SPL tone), so the
+// RMS of its samples converts straight to an approximate sound pressure level in dB - see
+// readSoundLevel(). It's digital, so it also doesn't pick up the ADC noise WiFi causes.
+// GPIO35 is input-only, which is fine for SD (data into the ESP32); SCK and WS are clocks the
+// ESP32 drives, so they need output-capable pins.
+const int MIC_SD_PIN = 35;
+const int MIC_SCK_PIN = 32;
+const int MIC_WS_PIN = 33;
+const i2s_port_t MIC_I2S_PORT = I2S_NUM_0;
+const int MIC_SAMPLE_RATE = 16000;
 
 // 4-pin MQ-7 (carbon monoxide) breakout module (VCC, GND, AO, DO). DO is left unconnected -
-// same as the sound sensor, only the raw analog signal is used. This breakout runs its heater
-// continuously at 5V with no firmware control, so unlike a datasheet-correct duty-cycled
-// reading, this is a relative CO trend rather than a calibrated ppm value.
-const int CO_SENSOR_PIN = 35; // ADC1, input-only, distinct from the sound sensor's GPIO34
+// only the raw analog signal is used. Powered from 5V, with AO reaching the pin through the main
+// board's 10k/20k divider (2/3 scale). This breakout runs its heater continuously with no
+// firmware control, so unlike a datasheet-correct duty-cycled reading, this is a relative CO
+// trend rather than a calibrated ppm value.
+const int CO_SENSOR_PIN = 39; // ADC1 (VN), input-only
 
 // 4-pin MQ-2 (smoke/combustible gas) breakout module (VCC, GND, AO, DO) - same shape as the
-// MQ-7 breakout: DO unconnected, heater runs continuously on-board, no firmware heater control.
-const int SMOKE_SENSOR_PIN = 32; // ADC1, input-only, distinct from GPIO34 (sound) / GPIO35 (CO)
+// MQ-7 breakout: DO unconnected, 5V through the same kind of divider, heater runs continuously
+// on-board, no firmware heater control.
+const int SMOKE_SENSOR_PIN = 34; // ADC1, input-only
 
 // 3-pin DHT22 module (VCC, DATA, GND) - digital, not analog, so it doesn't need an ADC pin.
 // 3-pin breakouts include the required pull-up resistor on DATA on-board.
@@ -52,68 +55,105 @@ const unsigned long SAMPLE_INTERVAL_MS = 100;
 unsigned long lastSampleAt = 0;
 unsigned long bootAt = 0;
 
-// How long readSoundLevel() spends sampling the raw MAX9814 waveform per call - several cycles
-// even of a low-pitched sound (~100Hz -> 10ms/cycle), and long enough for the RMS to average
-// out single-sample ADC spikes, while staying inside SAMPLE_INTERVAL_MS's 100ms budget alongside
-// the CO/smoke/DHT22 work.
+// How much audio readSoundLevel() measures per call - several cycles even of a low-pitched sound
+// (~100Hz -> 10ms/cycle), while staying inside SAMPLE_INTERVAL_MS's 100ms budget alongside the
+// CO/smoke/DHT22 work.
 const unsigned long SOUND_WINDOW_MS = 50;
+const int SOUND_WINDOW_SAMPLES = MIC_SAMPLE_RATE * SOUND_WINDOW_MS / 1000;
 
-// Derives a "loudness" value from the MAX9814's raw AC audio output: the RMS amplitude of the
-// waveform around its own mean (the ~1.25V DC bias) while sampling continuously for
-// SOUND_WINDOW_MS. Silence stays near the ADC's own noise floor; louder sound raises it. RMS
-// rather than peak-to-peak (max - min) because max - min is set by the two most extreme samples
-// in the window, so a single ADC spike reads as loud - it made a quiet room read anywhere from
-// ~550 to ~1900. With the chip's output capped at ~2Vpp, the highest this reaches is ~850.
-int readSoundLevel() {
-  int64_t sum = 0;
-  int64_t sumOfSquares = 0;
-  int32_t count = 0;
-  unsigned long start = millis();
-  while (millis() - start < SOUND_WINDOW_MS) {
-    int32_t sample = analogRead(SOUND_SENSOR_PIN);
-    sum += sample;
-    sumOfSquares += sample * sample;
-    count++;
-  }
-  // Variance = mean of squares - square of mean; a tiny negative from rounding clamps to 0.
-  double mean = (double)sum / count;
-  double variance = (double)sumOfSquares / count - mean * mean;
-  return variance > 0 ? (int)lround(sqrt(variance)) : 0;
+// INMP441 datasheet: a 94 dB SPL tone reads -26 dBFS, so SPL = dBFS + 120. Unit-to-unit
+// tolerance is about +/-1 dB, and the reading is unweighted (not dBA), so treat it as an
+// approximate level - good for "how loud is the room", not a certified sound meter.
+const double MIC_DBFS_TO_SPL = 94.0 + 26.0;
+// The INMP441 sends 24-bit samples left-aligned in 32-bit slots.
+const double MIC_FULL_SCALE = 8388608.0; // 2^23
+
+void setupMic() {
+  i2s_config_t config = {};
+  config.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX);
+  config.sample_rate = MIC_SAMPLE_RATE;
+  config.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
+  config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT; // L/R tied to GND
+  config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  config.dma_buf_count = 4;
+  config.dma_buf_len = 256;
+
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num = I2S_PIN_NO_CHANGE;
+  pins.bck_io_num = MIC_SCK_PIN;
+  pins.ws_io_num = MIC_WS_PIN;
+  pins.data_out_num = I2S_PIN_NO_CHANGE;
+  pins.data_in_num = MIC_SD_PIN;
+
+  i2s_driver_install(MIC_I2S_PORT, &config, 0, NULL);
+  i2s_set_pin(MIC_I2S_PORT, &pins);
+  i2s_zero_dma_buffer(MIC_I2S_PORT);
 }
 
-// A reading at or above this counts as "loud". Send "CALIBRATE" over Serial
-// to re-measure this for the room the device is actually installed in
-// (see runCalibration) - this fallback only applies on a fresh device or
-// after NVS is erased. A rough placeholder for GAIN at 40dB, not a measured value.
-const int DEFAULT_LOUD_THRESHOLD = 150;
+// Approximate sound pressure level (dB SPL, unweighted) over the most recent SOUND_WINDOW_MS of
+// audio: the RMS of the samples around their own mean (the INMP441 has a small DC offset),
+// converted to dBFS and then to SPL with the mic's fixed sensitivity. Reads the freshest audio
+// rather than whatever has queued up since the last call, so the level is "now", not ~100ms ago.
+int readSoundLevel() {
+  static int32_t samples[SOUND_WINDOW_SAMPLES];
+  // Drop the audio that piled up in DMA between calls (non-blocking reads until a partial one),
+  // then block for one fresh window's worth.
+  size_t bytesRead = 0;
+  do {
+    i2s_read(MIC_I2S_PORT, samples, sizeof(samples), &bytesRead, 0);
+  } while (bytesRead == sizeof(samples));
+  bytesRead = 0;
+  i2s_read(MIC_I2S_PORT, samples, sizeof(samples), &bytesRead, pdMS_TO_TICKS(SOUND_WINDOW_MS * 2));
+  int count = bytesRead / sizeof(int32_t);
+  if (count == 0) {
+    return 0;
+  }
+
+  double sum = 0;
+  double sumOfSquares = 0;
+  for (int i = 0; i < count; i++) {
+    double sample = (double)(samples[i] >> 8); // 24-bit value
+    sum += sample;
+    sumOfSquares += sample * sample;
+  }
+  double mean = sum / count;
+  double variance = sumOfSquares / count - mean * mean;
+  double rms = variance > 1.0 ? sqrt(variance) : 1.0; // floor avoids log10(0)
+  double dbfs = 20.0 * log10(rms / MIC_FULL_SCALE);
+  return (int)lround(dbfs + MIC_DBFS_TO_SPL);
+}
+
+// A reading (dB SPL) at or above this counts as "loud". Send "CALIBRATE" over Serial to
+// re-measure this for the room the device is actually installed in (see runCalibration) - this
+// fallback only applies on a fresh device or after NVS is erased. 70 dB is loud conversation or
+// a TV turned up; a party with music typically runs 80+.
+const int DEFAULT_LOUD_THRESHOLD = 70;
 int loudThreshold = DEFAULT_LOUD_THRESHOLD;
 
 // How long a CALIBRATE run samples for, and how the threshold is derived from it: the 99th
 // percentile of the quiet-room readings (not the single highest one, so one stray spike during
-// the run can't inflate it), times CALIBRATION_FACTOR (3x amplitude, ~+10dB), but at least
-// CALIBRATION_MIN_MARGIN above it - a proportional margin alone would sit right on top of the
-// ADC's own noise if the room is very quiet.
+// the run can't inflate it), plus CALIBRATION_MARGIN_DB.
 const unsigned long CALIBRATION_DURATION_MS = 5000;
 const int CALIBRATION_PERCENTILE = 99;
-const int CALIBRATION_FACTOR = 3;
-const int CALIBRATION_MIN_MARGIN = 50;
+const int CALIBRATION_MARGIN_DB = 10;
 // Enough room for every readSoundLevel() call CALIBRATION_DURATION_MS can fit.
 const int CALIBRATION_MAX_READINGS = CALIBRATION_DURATION_MS / SOUND_WINDOW_MS + 1;
 
 // Persists loudThreshold across power cycles (ESP32 NVS flash) so a
-// calibration done once survives a reboot/power-off. The key changed along with the reading's
-// units (peak-to-peak -> RMS), so a threshold calibrated for the old measurement is ignored
-// instead of loaded as if it still meant the same thing.
+// calibration done once survives a reboot/power-off. The key changes whenever the reading's
+// units do (MAX9814 peak-to-peak -> MAX9814 RMS -> INMP441 dB SPL), so a threshold calibrated
+// for an old measurement is ignored instead of loaded as if it still meant the same thing.
 Preferences preferences;
 const char* PREFS_NAMESPACE = "ambient";
-const char* PREFS_KEY_LOUD_THRESHOLD = "loudRms";
+const char* PREFS_KEY_LOUD_THRESHOLD = "loudDb";
 
 // A sound only counts as loud after LOUD_SUSTAIN_SAMPLES consecutive readings at/above
 // loudThreshold (~250ms at SAMPLE_INTERVAL_MS), so one noisy reading can't start an event.
-// Once loud, it stays loud until a reading drops below LOUD_RELEASE_PERCENT of the threshold -
-// the gap keeps a level hovering right at the threshold from counting as many separate events.
+// Once loud, it stays loud until a reading drops LOUD_RELEASE_DB below the threshold - the gap
+// keeps a level hovering right at the threshold from counting as many separate events.
 const int LOUD_SUSTAIN_SAMPLES = 3;
-const int LOUD_RELEASE_PERCENT = 75;
+const int LOUD_RELEASE_DB = 3;
 
 // A sound that stays loud continuously (music, a party) counts as another loud event every
 // LOUD_REPEAT_MS - otherwise it would be a single event however long it lasted, and never reach
@@ -280,7 +320,7 @@ void setup() {
   Serial.begin(115200);
   bootAt = millis();
 
-  pinMode(SOUND_SENSOR_PIN, INPUT);
+  setupMic();
   pinMode(CO_SENSOR_PIN, INPUT);
   pinMode(SMOKE_SENSOR_PIN, INPUT);
   dht.begin();
@@ -306,7 +346,7 @@ void setup() {
   Serial.print("Loaded SMOKE_ALERT_THRESHOLD: ");
   Serial.println(smokeAlertThreshold);
 
-  Serial.println("millis,analog");
+  Serial.println("millis,sound_db");
   Serial.println("Send CALIBRATE <pin> over Serial (in a quiet room) to re-measure the sound threshold.");
   Serial.println("Send CALIBRATE_CO <pin> over Serial (in clean air) to re-measure the CO threshold.");
   Serial.println("Send CALIBRATE_SMOKE <pin> over Serial (in clean air) to re-measure the smoke threshold.");
@@ -317,7 +357,7 @@ void setup() {
 // Triggered by sending the line "CALIBRATE" over Serial. Pauses normal
 // sampling for CALIBRATION_DURATION_MS, records every reading during that
 // window (the room should be quiet), and sets loudThreshold from their
-// CALIBRATION_PERCENTILE - see CALIBRATION_FACTOR for the margin on top.
+// CALIBRATION_PERCENTILE, plus CALIBRATION_MARGIN_DB on top.
 // Persisted immediately, so it survives a power-off - no need to recalibrate
 // after every reboot.
 void runCalibration() {
@@ -333,7 +373,7 @@ void runCalibration() {
   std::sort(readings, readings + readingCount);
   int ambientLevel = readings[(readingCount - 1) * CALIBRATION_PERCENTILE / 100];
 
-  loudThreshold = max(ambientLevel * CALIBRATION_FACTOR, ambientLevel + CALIBRATION_MIN_MARGIN);
+  loudThreshold = ambientLevel + CALIBRATION_MARGIN_DB;
   preferences.putInt(PREFS_KEY_LOUD_THRESHOLD, loudThreshold);
 
   Serial.print("CALIBRATED,");
@@ -351,7 +391,7 @@ void runCalibration() {
 // the room's normal everyday volume as loud. Persisted the same way as a CALIBRATE result.
 void setLoudThreshold(int value) {
   if (value <= 0) {
-    Serial.println("SET_LOUD_THRESHOLD needs a positive number, e.g. SET_LOUD_THRESHOLD 200");
+    Serial.println("SET_LOUD_THRESHOLD needs a positive number of dB, e.g. SET_LOUD_THRESHOLD 75");
     return;
   }
 
@@ -524,6 +564,13 @@ void checkSerialCommand() {
 // the raw level so the Sensors page can show the reading relative to what actually triggered
 // it, instead of a bare uncalibrated number. Always the sensor's normal alert threshold, even
 // for an emergency-tier alert, so "threshold" means the same thing everywhere it's shown.
+// Only called for an actual ALERT (repeated loud noise, sustained elevated CO, or a smoke
+// threshold crossing), not every raw sample - keeps server/notification traffic to genuine
+// incidents. `threshold` is this sensor's own calibrated alert threshold (loudThreshold,
+// coAlertThreshold, or smokeAlertThreshold) at the moment of the alert - reported alongside
+// the raw level so the Sensors page can show the reading relative to what actually triggered
+// it, instead of a bare uncalibrated number. Always the sensor's normal alert threshold, even
+// for an emergency-tier alert, so "threshold" means the same thing everywhere it's shown.
 void sendAmbientAlert(const String& sensor, int level, int threshold, const String& detail) {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Skipping alert POST: WiFi not connected.");
@@ -629,8 +676,8 @@ void recordLoudEvent(unsigned long now, int analogValue) {
 
 // Called with every sound reading. Enters the loud state (and records an event) after
 // LOUD_SUSTAIN_SAMPLES consecutive readings at/above loudThreshold, records another event every
-// LOUD_REPEAT_MS it stays loud, and leaves it once a reading drops below LOUD_RELEASE_PERCENT of
-// the threshold.
+// LOUD_REPEAT_MS it stays loud, and leaves it once a reading drops LOUD_RELEASE_DB below the
+// threshold.
 void updateLoudState(unsigned long now, int analogValue) {
   if (!isLoud) {
     loudSampleStreak = analogValue >= loudThreshold ? loudSampleStreak + 1 : 0;
@@ -642,7 +689,7 @@ void updateLoudState(unsigned long now, int analogValue) {
     return;
   }
 
-  if (analogValue * 100 < loudThreshold * LOUD_RELEASE_PERCENT) {
+  if (analogValue < loudThreshold - LOUD_RELEASE_DB) {
     isLoud = false;
     loudSampleStreak = 0;
   } else if (now - lastLoudEventAt >= LOUD_REPEAT_MS) {

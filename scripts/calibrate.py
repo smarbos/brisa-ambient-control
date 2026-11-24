@@ -3,8 +3,8 @@
 
 Sends the "CALIBRATE" command that main.cpp's checkSerialCommand() listens
 for: the firmware samples for ~5 seconds (keep the room quiet while it
-runs), sets loudThreshold to 3x the 99th-percentile quiet reading (at least
-+50), and persists it to flash (survives a reboot/power-off).
+runs), sets loudThreshold to the 99th-percentile quiet reading + 10 dB, and
+persists it to flash (survives a reboot/power-off).
 
 With --threshold N, skips measuring and sets loudThreshold to N instead
 (the firmware's "SET_LOUD_THRESHOLD N" command) - for when the calibrated
