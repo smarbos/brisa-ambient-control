@@ -1,16 +1,27 @@
-# Main board v1.4 (single-sided, through-hole)
+# Main board v1.5 (single-sided, through-hole)
 
 96 × 60 mm board made on painted copper-clad pertinax: a diode laser burns the paint off,
 then the exposed copper is etched away. Wiring matches `../PINOUT.md`.
 
 | File | Use |
 |------|-----|
-| `laser-copper-bottom-v1.4.svg` | Laser file. Black = burn. Already mirrored (it's the copper side). |
-| `laser-copper-bottom-v1.4-1200dpi.png` | Same as a 1200 DPI bitmap, for image-mode engraving (96 × 60 mm). |
-| `assembly-top-v1.4.svg` | Component-side guide. Print at 100% and check the 50 mm bar. |
+| `laser-copper-bottom-v1.5.svg` | Laser file. Black = burn. Already mirrored (it's the copper side). |
+| `laser-copper-bottom-v1.5-1200dpi.png` | Same as a 1200 DPI bitmap, for image-mode engraving (96 × 60 mm). |
+| `assembly-top-v1.5.svg` | Component-side guide. Print at 100% and check the 50 mm bar. |
 | `generate_pcb.py` | Regenerates all three. Edit the constants at the top, then run it. |
 
 v1 (70 × 60 mm, 3V3-only, Dupont headers) is in git history before this file's v1.3 commit.
+
+## Changes from v1.4
+
+- **Filtered 3V3 for the sockets (R6 + C3).** The 3V3 run from the ESP32 to the connector stack
+  now goes through R6 (47 Ω), and C3 at the bottom of the stack grew from 100 µF to 470 µF:
+  together an RC low-pass at ~7 Hz (50 Hz -17 dB, 100 Hz -23 dB). Powered from a phone charger or
+  a laptop's USB, 50/100 Hz mains ripple reached the INMP441 through its supply and read as
+  ~85 dB of hum in a quiet room (on a power bank it was gone). The MQ7/MQ2/BUZ sockets' 3V3 pins
+  are unused, so the mic, the DHT22 and the spare IO25 socket share the filtered line. They draw
+  ~3 mA, so R6 drops ~0.15 V (3.15 V left); keep whatever goes on IO25 to a few mA too.
+- Everything else (size, holes, pin positions) is unchanged from v1.4.
 
 ## Changes from v1.3
 
@@ -47,8 +58,9 @@ v1 (70 × 60 mm, 3V3-only, Dupont headers) is in git history before this file's 
 | R1, R3 | 10k, 1/4 W |
 | R2, R4 | 20k, 1/4 W |
 | R5 | 1k, 1/4 W |
+| R6 | 47 Ω, 1/4 W (3V3 filter) |
 | C1, C2 | 1 µF ceramic, 2.54 mm lead pitch |
-| C3 | 100 µF ≥10 V electrolytic, 5 mm body, 2.5 mm pitch |
+| C3 | 470 µF ≥6.3 V electrolytic, 6.3 mm body, 2.5 mm pitch (3V3 filter) |
 | C4 | 470 µF ≥10 V electrolytic, ≤8 mm body, 3.5 mm pitch |
 | F1 | Resettable PTC fuse, ~1.1 A hold, radial 5.08 mm (optional, with J7) |
 | D1 | 1N5822 Schottky (optional, with J7) |
@@ -61,7 +73,7 @@ v1 (70 × 60 mm, 3V3-only, Dupont headers) is in git history before this file's 
    `MOUNT_HOLES` and rerun.
 2. **Check the DevKit row spacing.** Most 38-pin boards are 25.4 mm (1.0") between rows;
    some clones are 24.13 mm. If yours differs, change `ESP_ROW_SPACING` and rerun.
-3. Print `assembly-top-v1.4.svg` on paper and lay the DevKit on it. The red pin names must
+3. Print `assembly-top-v1.5.svg` on paper and lay the DevKit on it. The red pin names must
    line up with your board's silkscreen.
 4. **The buzzer at 5V** must be a module that sounds on HIGH, as the firmware assumes.
 

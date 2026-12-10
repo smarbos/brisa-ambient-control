@@ -20,6 +20,10 @@ INMP441 I2S mic gets a 5-pin one (3V3, GND, then its three signals). Each connec
 signals run right to their J2 pins; the gas sensors pass through a 10k/20k divider (+1uF
 filter) and the buzzer through a 1k series resistor, so nothing above 3.3V reaches a GPIO even
 if a cable is plugged into the wrong socket. 3V3 leaves the stack at the top toward J2 pin 1,
+through R6: with C3 at the bottom of the stack it forms an RC low-pass, so the 3V3 modules (the
+mic above all) get a supply without the 50/100 Hz ripple a phone charger or a laptop's USB
+carries - unfiltered, that ripple read as ~85 dB of hum on the INMP441. The MQ7/MQ2/BUZ
+sockets' 3V3 pins are unused, so everything on the stack's 3V3 line can share the filter.
 GND and 5V leave at the bottom toward J2 pins 14 and 19 (5V outermost), and the external 5V
 input (terminal -> PTC fuse -> Schottky) sits in the corridor between those two bottom runs.
 """
@@ -33,7 +37,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 OUT = Path(__file__).resolve().parent
-VERSION = "1.4"
+VERSION = "1.5"
 
 W, H = 96.0, 60.0
 PITCH = 2.54
@@ -96,6 +100,7 @@ V5_RISER_X = 64.0
 GND_BOTTOM_Y = 51.5
 V5_BOTTOM_Y = 57.5
 V3_TOP_Y = 2.75
+R6_X = 30.0                # 3V3 filter resistor, lying flat in the top-edge 3V3 run
 CORRIDOR_Y = (GND_BOTTOM_Y + V5_BOTTOM_Y) / 2      # external 5V input parts sit on this line
 MOUNT_HOLES = [(3.5, 3.5), (3.5, H - 3.5), (W - 3.5, H - 3.5)]  # top-right is the antenna
 MOUNT_PAD_R = 2.6
@@ -155,7 +160,7 @@ for i, (label, supply, cond, signals, y) in enumerate(CONNECTORS):
     # module side of the series/divider resistor, if there is one
     snets = [n + "_IN" if cond else n for n, _ in signals]
     xs = ([X_5V] if supply == "5V" else []) + [X_3V3, X_GND] + sxs
-    nets = (["5V"] if supply == "5V" else []) + ["3V3", "GND"] + snets
+    nets = (["5V"] if supply == "5V" else []) + ["3V3_F", "GND"] + snets
     for x, n in zip(xs, nets):
         pad(n, x, y, 1.0, 1.7, 2.6)       # ovals stretched along y, away from the neighbours
     parts.append(("xh", f"J{i + 1}", label, xs, y, supply))
@@ -163,12 +168,16 @@ for i, (label, supply, cond, signals, y) in enumerate(CONNECTORS):
 # Supply lines through the stack
 first_5v = min(y for _, sup, _, _, y in CONNECTORS if sup == "5V")
 trace("5V", [(X_5V, first_5v), (X_5V, V5_BOTTOM_Y)], RAIL_W)
-trace("3V3", [(X_3V3, FIRST_Y), (X_3V3, LAST_Y)], RAIL_W)
+trace("3V3_F", [(X_3V3, FIRST_Y), (X_3V3, LAST_Y)], RAIL_W)
 trace("GND", [(X_GND, FIRST_Y), (X_GND, LAST_Y)], RAIL_W)
 
-# 3V3: up out of the stack, along the top edge, into J2 pin 1
-trace("3V3", [(X_3V3, FIRST_Y), (X_3V3, V3_TOP_Y), (ESP_J2_X - 1.25, V3_TOP_Y),
-              (ESP_J2_X, esp_y(1))], PWR_W)
+# 3V3: up out of the stack, along the top edge, through R6, into J2 pin 1. R6 + C3 (bottom of
+# the stack) cut off at ~7 Hz: 50 Hz -17 dB, 100 Hz -23 dB. The modules on it draw ~3 mA (mic
+# 1.4 mA, DHT22 up to 1.5 mA), so R6 drops ~0.15 V; keep IO25 to a few mA as well.
+R6_A, R6_B = (R6_X, V3_TOP_Y), (R6_X + R_LEN, V3_TOP_Y)
+trace("3V3_F", [(X_3V3, FIRST_Y), (X_3V3, V3_TOP_Y), R6_A], PWR_W)
+axial("R6", "47Ω", "3V3_F", R6_A, "3V3", R6_B)
+trace("3V3", [R6_B, (ESP_J2_X - 1.25, V3_TOP_Y), (ESP_J2_X, esp_y(1))], PWR_W)
 # GND: down out of the stack, along the bottom, up into J2 pin 14
 trace("GND", [(X_GND, LAST_Y), (X_GND, GND_BOTTOM_Y), (GND_RISER_X, GND_BOTTOM_Y),
               (GND_RISER_X, esp_y(14)), (ESP_J2_X, esp_y(14))], PWR_W)
@@ -215,13 +224,14 @@ for label, supply, cond, signals, y in CONNECTORS:
         fan_route(net, (node[0], out_y), pin)
 trace("GND", [(X_GND, GND_BRANCH_Y), (DIV["SMOKE"]["rb_x"] + R_LEN, GND_BRANCH_Y)], PWR_W)
 
-# 3V3 bulk cap below the stack: the 3V3 line runs on down past the last socket, GND sits beside it
+# 3V3 filter cap below the stack (the C of R6's RC): the 3V3 line runs on down past the last
+# socket, GND sits beside it. 470µF in a 6.3 mm body exists at 6.3 V, plenty for 3.3 V.
 C3_Y = 54.5
-trace("3V3", [(X_3V3, LAST_Y), (X_3V3, C3_Y)], RAIL_W)
+trace("3V3_F", [(X_3V3, LAST_Y), (X_3V3, C3_Y)], RAIL_W)
 trace("GND", [(X_GND, GND_BOTTOM_Y), (X_GND, C3_Y)], PWR_W)
-pad("3V3", X_3V3, C3_Y, 0.8, 1.8, square=True)
+pad("3V3_F", X_3V3, C3_Y, 0.8, 1.8, square=True)
 pad("GND", X_GND, C3_Y, 0.8, 1.8)
-parts.append(("radial", "C3", "100µF", (X_3V3, C3_Y), (X_GND, C3_Y), 5.0, True))
+parts.append(("radial", "C3", "470µF", (X_3V3, C3_Y), (X_GND, C3_Y), 6.3, True))
 
 # External 5V input in the bottom corridor: terminal -> PTC -> Schottky -> 5V run
 T_GND_X = 20.0
@@ -445,7 +455,7 @@ def write_assembly_svg(all_copper):
         "  BUZ (4-pin): VCC/+→5V, GND/-→GND, I/O→SIG, 3V3 pin left empty.",
         "  MIC (5-pin, INMP441): VDD→3V3, GND→GND, WS→WS, SCK→SCK, SD→SD. Tie L/R to GND on the mic.",
         "  DHT (3-pin): VCC→3V3, DATA→SIG.   IO25 (3-pin): spare GPIO.",
-        "R1,R3 10k · R2,R4 20k · R5 1k · C1,C2 1µF ceramic · C3 100µF/10V · C4 470µF/10V",
+        "R1,R3 10k · R2,R4 20k · R5 1k · R6 47Ω · C1,C2 1µF ceramic · C3 470µF/6.3V (6.3 mm) · C4 470µF/10V",
         "D1 1N5822 (band toward the right) · F1 PTC ~1.1A hold · J7 2-pin 5.08 mm screw terminal",
         "Drills: 1.0 headers/XH/PTC · 0.8 resistors/caps · 1.3 terminal · 1.4 diode · 3.2 mounting",
         "Red pin names = pins this board uses: check them against your DevKit's silkscreen.",

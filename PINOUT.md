@@ -25,6 +25,9 @@ module itself (it then sends the left channel, which the firmware reads).
 - **USB-C on the DevKit** powers everything, as before. The DevKit's `5V` pin feeds the 5V
   sockets; its `3V3` regulator only feeds the ESP32 and the 3V3 sockets now, since the gas
   sensor heaters moved to 5V.
+- **From board v1.5 the 3V3 sockets (MIC, IO25, DHT) get filtered 3V3:** R6 (47 Ω) + C3
+  (470 µF), an RC low-pass that keeps a charger's 50/100 Hz ripple out of the mic. Budget a few
+  mA in total on those sockets (R6 drops ~0.15 V at 3 mA).
 - **Optional screw terminal (J8, "5V IN")**: regulated 5V in → PTC fuse → Schottky diode →
   the same 5V line. Lets the device run with the USB port closed inside the enclosure. Check
   whether your DevKit has a diode on USB VBUS before connecting both at once (otherwise J8
