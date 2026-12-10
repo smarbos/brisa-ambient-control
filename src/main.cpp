@@ -21,7 +21,7 @@ WiFiClientSecure secureClient;
 // INMP441 I2S MEMS microphone (VDD, GND, SD, SCK, WS, L/R - L/R tied to GND on the module, so
 // it sends the left channel). Unlike the analog MAX9814 it replaced, it has no automatic gain
 // control and a fixed, datasheet-specified sensitivity (-26 dBFS for a 94 dB SPL tone), so the
-// RMS of its samples converts straight to an approximate sound pressure level in dB - see
+// RMS of its (A-weighted) samples converts straight to an approximate sound level in dBA - see
 // readSoundLevel(). It's digital, so it also doesn't pick up the ADC noise WiFi causes.
 // GPIO35 is input-only, which is fine for SD (data into the ESP32); SCK and WS are clocks the
 // ESP32 drives, so they need output-capable pins.
@@ -55,19 +55,29 @@ const int BUZZER_PIN = 26; // general-purpose digital output, avoids strapping/f
 const unsigned long SAMPLE_INTERVAL_MS = 100;
 unsigned long lastSampleAt = 0;
 unsigned long bootAt = 0;
+// The DHT22 needs this long after power-up before its first read succeeds.
+const unsigned long DHT_STARTUP_MS = 2000;
+void primeReadings(); // defined after the sensors' read functions, further down
+void readDht();
 
-// How much audio readSoundLevel() measures per call - several cycles even of a low-pitched sound
-// (~100Hz -> 10ms/cycle), while staying inside SAMPLE_INTERVAL_MS's 100ms budget alongside the
-// CO/smoke/DHT22 work.
+// The least audio one readSoundLevel() call measures - several cycles even of a low-pitched
+// sound (~100Hz -> 10ms/cycle). Normally a call measures more: everything since the previous
+// call (~100ms at SAMPLE_INTERVAL_MS), so no audio between readings goes unmeasured.
 const unsigned long SOUND_WINDOW_MS = 50;
 const int SOUND_WINDOW_SAMPLES = MIC_SAMPLE_RATE * SOUND_WINDOW_MS / 1000;
+// The I2S DMA ring has to hold the audio of a full SAMPLE_INTERVAL_MS (and some slack) between
+// calls: 8 x 256 samples = 128ms at 16kHz.
+const int MIC_DMA_BUF_COUNT = 8;
+const int MIC_DMA_BUF_LEN = 256;
 
 // INMP441 datasheet: a 94 dB SPL tone reads -26 dBFS, so SPL = dBFS + 120. Unit-to-unit
-// tolerance is about +/-1 dB, and the reading is unweighted (not dBA), so treat it as an
-// approximate level - good for "how loud is the room", not a certified sound meter.
+// tolerance is about +/-1 dB, so treat it as an approximate level - good for "how loud is the
+// room", not a certified sound meter.
 const double MIC_DBFS_TO_SPL = 94.0 + 26.0;
 // The INMP441 sends 24-bit samples left-aligned in 32-bit slots.
 const double MIC_FULL_SCALE = 8388608.0; // 2^23
+// How far right to shift each 32-bit I2S slot to get the 24-bit sample.
+const int MIC_SAMPLE_SHIFT = 8;
 
 void setupMic() {
   i2s_config_t config = {};
@@ -75,10 +85,14 @@ void setupMic() {
   config.sample_rate = MIC_SAMPLE_RATE;
   config.bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT;
   config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT; // L/R tied to GND
-  config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  // STAND_MSB, though the INMP441 speaks standard I2S: with STAND_I2S the ESP32 latches the slot
+  // one bit late - the sample's sign bit is lost (every reading doubled, +6 dB, and loud sounds
+  // wrap around) and bit 0 picks up the next slot's first bit. Measured on the v1.4 board:
+  // STAND_I2S fills bits 31..9 plus a stray bit 0, STAND_MSB exactly bits 31..8.
+  config.communication_format = I2S_COMM_FORMAT_STAND_MSB;
   config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-  config.dma_buf_count = 4;
-  config.dma_buf_len = 256;
+  config.dma_buf_count = MIC_DMA_BUF_COUNT;
+  config.dma_buf_len = MIC_DMA_BUF_LEN;
 
   i2s_pin_config_t pins = {};
   pins.mck_io_num = I2S_PIN_NO_CHANGE;
@@ -92,40 +106,76 @@ void setupMic() {
   i2s_zero_dma_buffer(MIC_I2S_PORT);
 }
 
-// Approximate sound pressure level (dB SPL, unweighted) over the most recent SOUND_WINDOW_MS of
-// audio: the RMS of the samples around their own mean (the INMP441 has a small DC offset),
-// converted to dBFS and then to SPL with the mic's fixed sensitivity. Reads the freshest audio
-// rather than whatever has queued up since the last call, so the level is "now", not ~100ms ago.
+// A-weighting, as two biquads at MIC_SAMPLE_RATE (bilinear transform of the standard analog
+// curve's 20.6 Hz x2, 107.7 Hz and 737.9 Hz poles; its 12194 Hz poles sit above this sample
+// rate's 8 kHz Nyquist and are left out). Within 0.2 dB of the standard up to 2 kHz, up to ~2.7 dB
+// high near 8 kHz. Weighting is what keeps mains hum out of the reading: a phone charger or a
+// laptop's USB lets 50/100 Hz ripple into the mic's supply, and measured unweighted that hum
+// alone read ~85 dB in a quiet room. A-weighting cuts 50 Hz by 30 dB and 100 Hz by 19 dB - and
+// dBA is the unit noise rules and complaints use anyway. Doubles: the 20.6 Hz poles sit so close
+// to z=1 that float rounding would add noise of its own.
+struct Biquad {
+  double a1, a2;
+  double z1, z2; // transposed direct form II state; b = {1, -2, 1} (two zeros at DC)
+  double step(double x) {
+    double y = x + z1;
+    z1 = -2.0 * x - a1 * y + z2;
+    z2 = x - a2 * y;
+    return y;
+  }
+};
+Biquad aWeightLow{-1.9838858883237187, 0.9839508044724976, 0, 0};
+Biquad aWeightHigh{-1.7039158158188814, 0.7144648340466339, 0, 0};
+const double A_WEIGHT_GAIN = 1.0577014160411642; // 0 dB at 1 kHz
+
+double aWeight(double x) {
+  return A_WEIGHT_GAIN * aWeightHigh.step(aWeightLow.step(x));
+}
+
+// Approximate A-weighted sound level (dBA) of the audio since the previous call - at least
+// SOUND_WINDOW_MS of it, blocking for more if less has arrived. The filter runs over the
+// continuous stream, so its state carries across calls; the zeros at DC also remove the
+// INMP441's small DC offset. Then RMS -> dBFS -> dB with the mic's fixed sensitivity.
 int readSoundLevel() {
-  static int32_t samples[SOUND_WINDOW_SAMPLES];
-  // Drop the audio that piled up in DMA between calls (non-blocking reads until a partial one),
-  // then block for one fresh window's worth.
-  size_t bytesRead = 0;
-  do {
-    i2s_read(MIC_I2S_PORT, samples, sizeof(samples), &bytesRead, 0);
-  } while (bytesRead == sizeof(samples));
-  bytesRead = 0;
-  i2s_read(MIC_I2S_PORT, samples, sizeof(samples), &bytesRead, pdMS_TO_TICKS(SOUND_WINDOW_MS * 2));
-  int count = bytesRead / sizeof(int32_t);
+  static int32_t samples[MIC_DMA_BUF_LEN];
+  double sumOfSquares = 0;
+  int count = 0;
+  while (true) {
+    size_t bytesRead = 0;
+    TickType_t wait = count >= SOUND_WINDOW_SAMPLES ? 0 : pdMS_TO_TICKS(SOUND_WINDOW_MS * 2);
+    i2s_read(MIC_I2S_PORT, samples, sizeof(samples), &bytesRead, wait);
+    int n = bytesRead / sizeof(int32_t);
+    for (int i = 0; i < n; i++) {
+      double y = aWeight((double)(samples[i] >> MIC_SAMPLE_SHIFT));
+      sumOfSquares += y * y;
+    }
+    count += n;
+    if (n == 0 || (count >= SOUND_WINDOW_SAMPLES && bytesRead < sizeof(samples))) {
+      break;
+    }
+  }
   if (count == 0) {
     return 0;
   }
 
-  double sum = 0;
-  double sumOfSquares = 0;
-  for (int i = 0; i < count; i++) {
-    double sample = (double)(samples[i] >> 8); // 24-bit value
-    sum += sample;
-    sumOfSquares += sample * sample;
+  double rms = sqrt(sumOfSquares / count);
+  if (rms < 1.0) {
+    rms = 1.0; // floor avoids log10(0)
   }
-  double mean = sum / count;
-  double variance = sumOfSquares / count - mean * mean;
-  double rms = variance > 1.0 ? sqrt(variance) : 1.0; // floor avoids log10(0)
   double dbfs = 20.0 * log10(rms / MIC_FULL_SCALE);
   return (int)lround(dbfs + MIC_DBFS_TO_SPL);
 }
 
-// A reading (dB SPL) at or above this counts as "loud". Send "CALIBRATE" over Serial to
+// Lets the filter settle on the mic's DC offset at boot, so the first readings aren't its
+// start-up transient.
+void settleMic() {
+  unsigned long start = millis();
+  while (millis() - start < 500) {
+    readSoundLevel();
+  }
+}
+
+// A reading (dBA) at or above this counts as "loud". Send "CALIBRATE" over Serial to
 // re-measure this for the room the device is actually installed in (see runCalibration) - this
 // fallback only applies on a fresh device or after NVS is erased. 70 dB is loud conversation or
 // a TV turned up; a party with music typically runs 80+.
@@ -143,11 +193,11 @@ const int CALIBRATION_MAX_READINGS = CALIBRATION_DURATION_MS / SOUND_WINDOW_MS +
 
 // Persists loudThreshold across power cycles (ESP32 NVS flash) so a
 // calibration done once survives a reboot/power-off. The key changes whenever the reading's
-// units do (MAX9814 peak-to-peak -> MAX9814 RMS -> INMP441 dB SPL), so a threshold calibrated
+// units do (MAX9814 peak-to-peak -> MAX9814 RMS -> INMP441 dB SPL -> INMP441 dBA), so a threshold calibrated
 // for an old measurement is ignored instead of loaded as if it still meant the same thing.
 Preferences preferences;
 const char* PREFS_NAMESPACE = "ambient";
-const char* PREFS_KEY_LOUD_THRESHOLD = "loudDb";
+const char* PREFS_KEY_LOUD_THRESHOLD = "loudDbA";
 
 // A sound only counts as loud after LOUD_SUSTAIN_SAMPLES consecutive readings at/above
 // loudThreshold (~250ms at SAMPLE_INTERVAL_MS), so one noisy reading can't start an event.
@@ -233,7 +283,7 @@ int coAlertThreshold = DEFAULT_CO_ALERT_THRESHOLD;
 // How long a CALIBRATE_CO run samples for, and how much headroom it adds above the highest
 // clean-air reading it saw during that window - same shape as the sound sensor's calibration,
 // kept as its own constants since MQ-7's electrical range differs from the sound module's.
-const unsigned long CO_CALIBRATION_DURATION_MS = 5000;
+const unsigned long CO_CALIBRATION_DURATION_MS = 30000;
 const int CO_CALIBRATION_MARGIN = 300;
 
 const char* PREFS_KEY_CO_THRESHOLD = "coThresh";
@@ -247,13 +297,14 @@ unsigned long lastCoAlertAt = 0; // 0 means "never alerted yet"
 const int DEFAULT_SMOKE_ALERT_THRESHOLD = 2500;
 int smokeAlertThreshold = DEFAULT_SMOKE_ALERT_THRESHOLD;
 
-const unsigned long SMOKE_CALIBRATION_DURATION_MS = 5000;
+const unsigned long SMOKE_CALIBRATION_DURATION_MS = 30000;
 const int SMOKE_CALIBRATION_MARGIN = 300;
 
 const char* PREFS_KEY_SMOKE_THRESHOLD = "smokeThresh";
 
 int lastSmokeValue = 0;
-bool wasSmokeHigh = false;
+unsigned long smokeHighSince = 0; // 0 means "not currently above threshold"
+bool wasSmokeAlerting = false;   // already alerted for the current sustained-high stretch
 unsigned long lastSmokeAlertAt = 0; // 0 means "never alerted yet"
 
 // Emergency tier (see checkSmokeEmergency/checkCoEmergency) - independent from the "since" state
@@ -371,6 +422,7 @@ void setup() {
   bootAt = millis();
 
   setupMic();
+  settleMic();
   pinMode(CO_SENSOR_PIN, INPUT);
   pinMode(SMOKE_SENSOR_PIN, INPUT);
   dht.begin();
@@ -396,13 +448,18 @@ void setup() {
   Serial.print("Loaded SMOKE_ALERT_THRESHOLD: ");
   Serial.println(smokeAlertThreshold);
 
-  Serial.println("millis,sound_db");
+  Serial.print("ambient-control firmware ");
+  Serial.println(FIRMWARE_VERSION);
+  Serial.println("millis,sound_dba");
   Serial.println("Send CALIBRATE <pin> over Serial (in a quiet room) to re-measure the sound threshold.");
   Serial.println("Send CALIBRATE_CO <pin> over Serial (in clean air) to re-measure the CO threshold.");
   Serial.println("Send CALIBRATE_SMOKE <pin> over Serial (in clean air) to re-measure the smoke threshold.");
 
   beginOfflineLog();
 
+  // Before connecting: the first heartbeat goes out the moment WiFi connects, and it used to
+  // report every sensor as 0 because nothing had been measured yet.
+  primeReadings();
   connectWiFi();
 }
 
@@ -457,18 +514,38 @@ void setLoudThreshold(int value) {
   loudSampleStreak = 0;
 }
 
+// The MQ sensors' analog lines pick up occasional single-sample spikes (on the v1.4 board a
+// 15-minute clean-air log showed CO jumping 0..610 and smoke 191..995 around steady medians of
+// ~141/~442) - electrical noise, not gas. Every gas reading is therefore the median of
+// GAS_ADC_SAMPLES back-to-back conversions, which discards those outliers (~10us each, so the
+// whole read stays well under a millisecond).
+const int GAS_ADC_SAMPLES = 15;
+
+int readGasSensor(int pin) {
+  int samples[GAS_ADC_SAMPLES];
+  for (int i = 0; i < GAS_ADC_SAMPLES; i++) {
+    int value = analogRead(pin);
+    int j = i;
+    for (; j > 0 && samples[j - 1] > value; j--) {
+      samples[j] = samples[j - 1];
+    }
+    samples[j] = value;
+  }
+  return samples[GAS_ADC_SAMPLES / 2];
+}
+
 // Triggered by sending "CALIBRATE_CO" over Serial - independent from the sound sensor's
 // CALIBRATE command, so recalibrating one sensor never disturbs the other's saved threshold.
 // Measures this specific MQ-7 unit's clean-air baseline (accounts for manufacturing variance
 // between individual sensors) and sets coAlertThreshold to that peak plus a safety margin.
 // Persisted immediately, survives a power-off.
 void runCoCalibration() {
-  Serial.println("CALIBRATING CO... keep the air clean for 5 seconds.");
+  Serial.println("CALIBRATING CO... keep the air clean for 30 seconds.");
 
   int cleanAirPeak = 0;
   unsigned long start = millis();
   while (millis() - start < CO_CALIBRATION_DURATION_MS) {
-    int value = analogRead(CO_SENSOR_PIN);
+    int value = readGasSensor(CO_SENSOR_PIN);
     if (value > cleanAirPeak) {
       cleanAirPeak = value;
     }
@@ -502,12 +579,12 @@ void runCoCalibration() {
 // calibration commands, same shape as runCoCalibration(). Measures this specific MQ-2 unit's
 // clean-air baseline and sets smokeAlertThreshold to that peak plus a safety margin.
 void runSmokeCalibration() {
-  Serial.println("CALIBRATING SMOKE... keep the air clean for 5 seconds.");
+  Serial.println("CALIBRATING SMOKE... keep the air clean for 30 seconds.");
 
   int cleanAirPeak = 0;
   unsigned long start = millis();
   while (millis() - start < SMOKE_CALIBRATION_DURATION_MS) {
-    int value = analogRead(SMOKE_SENSOR_PIN);
+    int value = readGasSensor(SMOKE_SENSOR_PIN);
     if (value > cleanAirPeak) {
       cleanAirPeak = value;
     }
@@ -534,7 +611,8 @@ void runSmokeCalibration() {
 
   // Avoid a spurious alert immediately after calibration if the air was mid-drift from the
   // sensor's own warm-up when the window ended.
-  wasSmokeHigh = false;
+  smokeHighSince = 0;
+  wasSmokeAlerting = false;
 }
 
 // Defined further down (after updateBuzzer(), which it calls) - forward-declared here so
@@ -913,6 +991,7 @@ void sendHeartbeat(int currentSoundLevel, int currentCoLevel, int currentSmokeLe
   // temperature/humidity have no threshold concept, so that key is simply omitted for them;
   // AmbientReadingDto treats it as optional either way.
   String body = String("{\"deviceId\":\"") + DEVICE_ID + "\",\"deviceName\":\"" + DEVICE_NAME +
+                "\",\"firmwareVersion\":\"" + FIRMWARE_VERSION +
                 "\",\"readings\":[{\"sensor\":\"sound\",\"level\":" + currentSoundLevel +
                 ",\"threshold\":" + loudThreshold +
                 "},{\"sensor\":\"co\",\"level\":" + currentCoLevel +
@@ -1048,21 +1127,29 @@ void checkCoAlert(unsigned long now, int coValue) {
   lastCoAlertAt = now;
 }
 
-// Smoke is urgent, unlike CO's sustained-exposure model - alerts on the rising edge (crossing
-// from below to at/above threshold), so a real smoke event gets reported within one sample
-// instead of waiting a minute. While it stays
+// Smoke is urgent, unlike CO's sustained-exposure model - alerts once the (median-filtered)
+// reading has stayed at/above threshold for SMOKE_SUSTAINED_MS (a few seconds, so a stray noise
+// spike can't fire it) instead of waiting a minute. While it stays
 // elevated, re-sends at most every SMOKE_REALERT_INTERVAL_MS - avoids spamming the API from
 // ADC noise bouncing right at the threshold, while still re-confirming reasonably often.
 void checkSmokeAlert(unsigned long now, int smokeValue) {
   bool isHigh = smokeValue >= smokeAlertThreshold;
 
   if (!isHigh) {
-    wasSmokeHigh = false;
+    smokeHighSince = 0;
+    wasSmokeAlerting = false;
     return;
   }
 
-  bool justCrossed = !wasSmokeHigh;
-  wasSmokeHigh = true;
+  if (smokeHighSince == 0) {
+    smokeHighSince = now;
+  }
+  if (now - smokeHighSince < SMOKE_SUSTAINED_MS) {
+    return;
+  }
+
+  bool justCrossed = !wasSmokeAlerting;
+  wasSmokeAlerting = true;
 
   if (!justCrossed && lastSmokeAlertAt != 0 && now - lastSmokeAlertAt < SMOKE_REALERT_INTERVAL_MS) {
     return;
@@ -1173,6 +1260,22 @@ void testBuzzer() {
 // timer (DHT_SAMPLE_INTERVAL_MS) rather than the 100ms loop the analog sensors use, since the
 // sensor's datasheet requires at least 2s between reads. A failed read (occasional timing
 // glitch or checksum failure) keeps the last known-good value rather than reporting garbage.
+// One reading of every sensor, so the heartbeat sent as soon as WiFi connects (see setup)
+// carries real values. The DHT22 can't be read until ~2 s after power-up, so this waits for that.
+void primeReadings() {
+  int soundLevel = readSoundLevel();
+  lastAnalogValue = soundLevel;
+  soundLevelSum += soundLevel;
+  soundLevelCount++;
+  lastCoValue = readGasSensor(CO_SENSOR_PIN);
+  lastSmokeValue = readGasSensor(SMOKE_SENSOR_PIN);
+  while (millis() - bootAt < DHT_STARTUP_MS) {
+    delay(10);
+  }
+  readDht();
+  lastDhtSampleAt = millis();
+}
+
 void readDht() {
   float humidity = dht.readHumidity();
   float temperature = dht.readTemperature();
@@ -1238,7 +1341,7 @@ void loop() {
 
   updateLoudState(now, analogValue);
 
-  int coValue = analogRead(CO_SENSOR_PIN);
+  int coValue = readGasSensor(CO_SENSOR_PIN);
   lastCoValue = coValue;
 
   Serial.print("CO,");
@@ -1251,7 +1354,7 @@ void loop() {
     checkCoEmergency(now, coValue);
   }
 
-  int smokeValue = analogRead(SMOKE_SENSOR_PIN);
+  int smokeValue = readGasSensor(SMOKE_SENSOR_PIN);
   lastSmokeValue = smokeValue;
 
   Serial.print("SMOKE,");

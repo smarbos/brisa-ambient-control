@@ -34,9 +34,16 @@ reads. Keep the cable short (~30 cm at most) - it carries a ~1 MHz clock.
 It replaced a MAX9814 analog mic amp, whose automatic gain control turned its own gain down as
 the room got louder - squashing exactly the quiet/loud difference this device exists to measure.
 The INMP441 has no gain control and a fixed, datasheet-specified sensitivity (-26 dBFS for a
-94 dB SPL tone), so `readSoundLevel()` turns the RMS of 50ms of samples into an approximate
-sound pressure level in dB (unweighted, about +/-1 dB unit to unit - a room-loudness reading,
-not a certified sound meter). Being digital, it also doesn't pick up the ADC noise WiFi causes.
+94 dB SPL tone), so `readSoundLevel()` turns the RMS of the A-weighted samples into an
+approximate sound level in dBA (about +/-1 dB unit to unit - a room-loudness reading, not a
+certified sound meter). Being digital, it also doesn't pick up the ADC noise WiFi causes.
+
+**Why A-weighted:** powered from a phone charger or a laptop's USB, 50/100 Hz mains ripple
+reaches the mic through its supply. Measured unweighted, that hum alone read ~85 dB in a quiet
+room (95% of the energy sat on 50 Hz and its harmonics; on a power bank it was gone).
+A-weighting, the standard for noise, cuts 50 Hz by 30 dB and 100 Hz by 19 dB. The filter runs on
+the continuous stream (two biquads, `aWeight()`), and each reading covers all the audio since the
+previous one.
 
 Bring-up: `pio run -e sound-sensor-test --target upload` flashes a mic-only sketch
 (`src/sound_sensor_test/`) that prints the raw sample and dB level, to check the wiring before
@@ -150,15 +157,15 @@ Sensores page (queued on the server, delivered on the device's next
 heartbeat - see the API's `AmbientService.recordHeartbeat` - so it can take
 up to `HEARTBEAT_INTERVAL_MS`, 5 minutes, to actually beep).
 
-`readSoundLevel()` turns 50ms of INMP441 audio into an approximate dB SPL level (see the
+`readSoundLevel()` turns the INMP441 audio since its previous call (~100ms) into an approximate dBA level (see the
 microphone wiring section above), which the sound-alerting logic below then compares against
 `loudThreshold`.
 
 Serial output (115200 baud):
 
 ```
-millis,sound_db                      <- sound level (dB SPL), every 100ms
-EVENT,millis,sound_db                <- a loud event: sustained loud sound, or another 5s of it
+millis,sound_dba                     <- sound level (dBA), every 100ms
+EVENT,millis,sound_dba               <- a loud event: sustained loud sound, or another 5s of it
 ALERT,millis,5 loud events within 30000ms   <- repeat-noise rule triggered, POSTed to the API
 CO,millis,analog                     <- CO sample, every 100ms
 CO_HIGH,millis,analog                <- CO reading just crossed coAlertThreshold
@@ -172,7 +179,7 @@ HUMIDITY,percent                     <- DHT22 sample, every 5s (only on a succes
 TEST_BUZZER: beeping for 1 second.   <- buzzer test triggered (Serial command or admin page)
 ```
 
-- `loudThreshold` (dB) marks a sample as "loud" - starts at `DEFAULT_LOUD_THRESHOLD`
+- `loudThreshold` (dBA) marks a sample as "loud" - starts at `DEFAULT_LOUD_THRESHOLD`
   (70 dB, loud conversation or a TV turned up) on a fresh device, but should be
   calibrated for wherever it's actually installed: make sure the room is
   quiet and run `scripts/calibrate.py` (or send the line `CALIBRATE <pin>` from
@@ -182,8 +189,8 @@ TEST_BUZZER: beeping for 1 second.   <- buzzer test triggered (Serial command or
   `CALIBRATED,threshold,ambientLevel`, and saves it to flash (ESP32 NVS) so
   it survives a power-off - no need to recalibrate after every reboot, only
   when the install location or its background noise changes. The saved key
-  changes whenever the reading's units do (it's `loudDb` since the INMP441),
-  so a threshold calibrated for the old MAX9814 is ignored.
+  changes whenever the reading's units do (`loudDbA` since readings became A-weighted),
+  so a threshold calibrated for an older measurement is ignored: recalibrate after updating.
 - If the calibrated threshold flags the room's normal everyday volume as
   loud, set it explicitly instead: `scripts/calibrate.py --threshold 75` (or
   send `SET_LOUD_THRESHOLD 75 <pin>`). Prints `LOUD_THRESHOLD_SET,value` and saves

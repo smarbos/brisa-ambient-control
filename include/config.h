@@ -1,5 +1,10 @@
 #pragma once
 
+// Firmware version, sent with every heartbeat and shown on the admin's Sensores page, so it's
+// clear which build each device is running. Bump it (semver) with every change that gets
+// flashed: patch for fixes, minor for new behaviour.
+#define FIRMWARE_VERSION "1.1.0"
+
 // Production API, reached over HTTPS through Traefik (see brisaManager's
 // docker-compose.prod.yml) - not this machine's local LAN IP. TLS is validated against
 // Let's Encrypt's root CA (see root_ca.h), not skipped.
@@ -41,9 +46,13 @@ constexpr unsigned long CO_REALERT_INTERVAL_MS = HEARTBEAT_INTERVAL_MS; // 5 min
 
 // MQ-2 (smoke/combustible gas) sensor timing. Same warm-up rationale as the MQ-7 (readings
 // aren't meaningful until the sensor's settled), but unlike CO's sustained-exposure model,
-// smoke alerts fire immediately on a threshold crossing - smoke response needs to be fast, not
+// smoke alerts fire within seconds of a threshold crossing - smoke response needs to be fast, not
 // averaged over a minute like CO exposure.
 constexpr unsigned long SMOKE_WARMUP_MS = 3UL * 60UL * 1000UL; // 3 minutes
+
+// A smoke reading must stay at/above smokeAlertThreshold this long before alerting - short
+// enough to stay fast for real smoke, long enough that one noisy ADC sample can't fire it.
+constexpr unsigned long SMOKE_SUSTAINED_MS = 3UL * 1000UL; // 3 seconds
 
 // While still elevated after the initial alert, re-sends at most this often - avoids spamming
 // the API from ADC noise bouncing right at the threshold, while still re-confirming quickly
