@@ -3,7 +3,7 @@
 // Firmware version, sent with every heartbeat and shown on the admin's Sensores page, so it's
 // clear which build each device is running. Bump it (semver) with every change that gets
 // flashed: patch for fixes, minor for new behaviour.
-#define FIRMWARE_VERSION "1.1.0"
+#define FIRMWARE_VERSION "1.2.0"
 
 // Production API, reached over HTTPS through Traefik (see brisaManager's
 // docker-compose.prod.yml) - not this machine's local LAN IP. TLS is validated against
@@ -24,10 +24,18 @@ constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
 // boot" and "dropped later". Matches the retry cadence used in the sibling plampstify project.
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS = 10000; // 10 seconds
 
+// Once associated with the access point, how long to wait for DHCP to hand out an IP before
+// restarting the connection. On a weak link (RSSI around -75 dBm or worse) DHCP can take
+// 25-45 s; restarting on the plain retry cadence above cut every DHCP exchange off mid-way, so the
+// device associated over and over without ever getting an address.
+constexpr unsigned long WIFI_DHCP_GRACE_MS = 45000; // 45 seconds
+
 // How often this device tells the server it's still alive (and what it's currently reading)
 // - see AmbientOfflineSchedulerService on the API side, which alerts staff if a device misses
 // enough of these in a row.
-constexpr unsigned long HEARTBEAT_INTERVAL_MS = 5UL * 60UL * 1000UL; // 5 minutes
+// Kept short so the Sensores page shows fresh readings and notices a dead device within ~90 s;
+// readings are upserted server-side (latest value per sensor), so this doesn't grow the database.
+constexpr unsigned long HEARTBEAT_INTERVAL_MS = 30UL * 1000UL; // 30 seconds
 
 // MQ-7 (carbon monoxide) sensor timing. The sensor's reading isn't meaningful until it's been
 // powered for a while (manufacturing datasheet burn-in behavior) - readings are sampled and
@@ -42,7 +50,7 @@ constexpr unsigned long CO_SUSTAINED_MS = 60UL * 1000UL; // 1 minute
 // Once sustained-high, re-sends an ALERT at most this often while it stays elevated - the API
 // dedupes repeated alerts for the same device+sensor into one open notification (see
 // AmbientService.recordAlert), so this is a "still elevated" ping, not new-notification spam.
-constexpr unsigned long CO_REALERT_INTERVAL_MS = HEARTBEAT_INTERVAL_MS; // 5 minutes
+constexpr unsigned long CO_REALERT_INTERVAL_MS = 5UL * 60UL * 1000UL; // 5 minutes
 
 // MQ-2 (smoke/combustible gas) sensor timing. Same warm-up rationale as the MQ-7 (readings
 // aren't meaningful until the sensor's settled), but unlike CO's sustained-exposure model,

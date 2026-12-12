@@ -331,6 +331,16 @@ static_assert(WIFI_NETWORK_COUNT > 0, "secrets.h must list at least one network 
 // Index into WIFI_NETWORKS of the network currently being tried (or last connected to).
 size_t currentWifiNetwork = 0;
 
+// Set from the WiFi event task (see setup()): associated with the access point but possibly
+// still waiting on DHCP. Lets connectWiFi()/maintainWiFi() give DHCP WIFI_DHCP_GRACE_MS instead
+// of restarting the connection underneath it.
+volatile bool wifiAssociated = false;
+volatile unsigned long wifiAssociatedAt = 0;
+
+bool waitingForDhcp(unsigned long now) {
+  return wifiAssociated && now - wifiAssociatedAt < WIFI_DHCP_GRACE_MS;
+}
+
 void beginWiFi(size_t index) {
   currentWifiNetwork = index;
   Serial.print("Trying WiFi network \"");
@@ -347,7 +357,8 @@ void connectWiFi() {
     beginWiFi(i);
 
     unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
+    while (WiFi.status() != WL_CONNECTED &&
+           (millis() - start < WIFI_CONNECT_TIMEOUT_MS || waitingForDhcp(millis()))) {
       delay(250);
       Serial.print(".");
     }
@@ -386,7 +397,7 @@ void maintainWiFi() {
   }
 
   unsigned long now = millis();
-  if (now - lastWifiRetryAt < WIFI_RETRY_INTERVAL_MS) {
+  if (now - lastWifiRetryAt < WIFI_RETRY_INTERVAL_MS || waitingForDhcp(now)) {
     return;
   }
   lastWifiRetryAt = now;
@@ -460,6 +471,18 @@ void setup() {
   // Before connecting: the first heartbeat goes out the moment WiFi connects, and it used to
   // report every sensor as 0 because nothing had been measured yet.
   primeReadings();
+  // Says why a connection attempt failed (wrong password, network not found, auth timeout...),
+  // instead of just a timeout - the only way to tell those apart without a debugger.
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    wifiAssociated = false;
+    wifi_err_reason_t reason = (wifi_err_reason_t)info.wifi_sta_disconnected.reason;
+    Serial.printf("WiFi disconnected: reason %d (%s)\n", reason, WiFi.disconnectReasonName(reason));
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) {
+    wifiAssociatedAt = millis();
+    wifiAssociated = true;
+    Serial.println("WiFi associated with the access point; waiting for an IP (DHCP)...");
+  }, ARDUINO_EVENT_WIFI_STA_CONNECTED);
   connectWiFi();
 }
 
@@ -1002,6 +1025,9 @@ void sendHeartbeat(int currentSoundLevel, int currentCoLevel, int currentSmokeLe
                 "},{\"sensor\":\"humidity\",\"level\":" + currentHumidity + "}]}";
 
   int statusCode = http.POST(body);
+  Serial.print("RSSI ");
+  Serial.print(WiFi.RSSI());
+  Serial.print(" dBm, ");
   Serial.print("HEARTBEAT POST ");
   Serial.print(url);
   Serial.print(" -> ");

@@ -155,7 +155,7 @@ also be tested on demand - either by sending `TEST_BUZZER` over Serial, or
 remotely, by clicking "Probar sirena" for the device on the admin web's
 Sensores page (queued on the server, delivered on the device's next
 heartbeat - see the API's `AmbientService.recordHeartbeat` - so it can take
-up to `HEARTBEAT_INTERVAL_MS`, 5 minutes, to actually beep).
+up to `HEARTBEAT_INTERVAL_MS`, 30 seconds, to actually beep).
 
 `readSoundLevel()` turns the INMP441 audio since its previous call (~100ms) into an approximate dBA level (see the
 microphone wiring section above), which the sound-alerting logic below then compares against
@@ -287,7 +287,7 @@ TEST_BUZZER: beeping for 1 second.   <- buzzer test triggered (Serial command or
   works by queuing the command server-side (`AmbientDevice.pendingCommand`)
   and piggybacking it onto the device's next heartbeat response - there's
   no separate inbound channel to the device - so it can take up to
-  `HEARTBEAT_INTERVAL_MS` (5 minutes) to actually beep, and delivery is
+  `HEARTBEAT_INTERVAL_MS` (30 seconds) to actually beep, and delivery is
   best-effort (if the response never reaches the device, the command is
   silently lost; just click the button again).
 - Every heartbeat and alert also reports the sensor's own current calibrated
@@ -331,7 +331,7 @@ arrive, not when they happened.
 
 Once WiFi connects (initially, or after a reconnect - see above), the
 device POSTs a heartbeat to `/ambient-heartbeat` right away, then every
-`HEARTBEAT_INTERVAL_MS` (5 minutes) after that - carrying its `deviceId`,
+`HEARTBEAT_INTERVAL_MS` (30 seconds) after that - carrying its `deviceId`,
 `deviceName`, and each sensor's current reading (sound, CO, smoke,
 temperature, and humidity). This
 is separate from `/ambient-alerts`: it happens whether or not anything is
@@ -340,14 +340,15 @@ silent - see `AmbientOfflineSchedulerService` on the API side, which runs
 every minute and checks every device's last heartbeat against two
 thresholds:
 
-- **12 minutes** (room for one missed beat): raises a `DEVICE_OFFLINE`
+- **3 minutes** (several missed beats in a row): raises a `DEVICE_OFFLINE`
   notification - "may be down".
 - **30 minutes**: raises a second, more urgent `DEVICE_OFFLINE`
   notification on top of the first - "still down, go check it, likely
   unplugged/tampered/WiFi outright failed".
 
 Both auto-resolve independently the moment the device's next heartbeat
-arrives. Each device's last-seen time and latest readings are visible on
+arrives. The Sensores page itself shows a device as offline once its last
+heartbeat is more than 90 seconds old. Each device's last-seen time and latest readings are visible on
 the admin UI's "Sensores" page.
 
 All five sensors this device is expected to carry (sound, CO, smoke,
